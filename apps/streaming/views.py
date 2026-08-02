@@ -1,13 +1,15 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from .models import Room
+from .models import Room, ChatMessage
 from .serializers import (
     TokenGenerateRequestSerializer,
     TokenGenerateResponseSerializer,
     RoomSerializer,
     RoomCreateSerializer,
     RoomVerifySerializer,
+    ChatMessageSerializer,
+    ChatMessageCreateSerializer,
 )
 from .services import generate_token
 
@@ -119,3 +121,63 @@ class RoomVerifyView(APIView):
             )
 
         return Response({"valid": True, "room_name": room_name}, status=status.HTTP_200_OK)
+
+
+class ChatMessageListCreateView(APIView):
+    """
+    GET  /api/rooms/<room_name>/messages/?since=<id>  - List chat messages (id > since).
+    POST /api/rooms/<room_name>/messages/             - Post a chat message.
+    """
+
+    def get(self, request, room_name, *args, **kwargs):
+        if not Room.objects.filter(room_name=room_name).exists():
+            return Response(
+                {"error": "Room not found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        queryset = ChatMessage.objects.filter(room_name=room_name)
+        since = request.query_params.get('since')
+        if since is not None:
+            try:
+                queryset = queryset.filter(id__gt=int(since))
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "Invalid 'since' parameter."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        serializer = ChatMessageSerializer(queryset, many=True)
+        return Response({"messages": serializer.data}, status=status.HTTP_200_OK)
+
+    def post(self, request, room_name, *args, **kwargs):
+        room = Room.objects.filter(room_name=room_name).first()
+        if room is None:
+            return Response(
+                {"error": "Room not found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        serializer = ChatMessageCreateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": "Invalid request parameters.", "details": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        validated_data = serializer.validated_data
+        password = validated_data.get('password', '')
+        if room.is_protected and not room.check_password(password):
+            return Response(
+                {"error": "This room is password-protected. A valid password is required to send messages."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        message = ChatMessage.objects.create(
+            room_name=room_name,
+            sender_name=validated_data.get('sender_name', 'Anonymous'),
+            role=validated_data.get('role', 'viewer'),
+            body=validated_data['body'],
+        )
+        response_serializer = ChatMessageSerializer(message)
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)

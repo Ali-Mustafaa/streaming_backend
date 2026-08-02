@@ -21,3 +21,14 @@ class Room(models.Model):
 
     def __str__(self) -> str:
         return self.room_name
+
+
+class ChatMessage(models.Model):
+    room_name = models.CharField(max_length=100, db_index=True)
+    sender_name = models.CharField(max_length=100, default='Anonymous')
+    role = models.CharField(max_length=20, default='viewer')
+    body = models.CharField(max_length=500)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['id']

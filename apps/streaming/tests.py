@@ -2,7 +2,7 @@ from django.test import TestCase
 from django.urls import reverse
 from rest_framework.test import APIClient
 from rest_framework import status
-from .models import Room
+from .models import Room, ChatMessage
 
 class LiveKitTokenAPITests(TestCase):
     def setUp(self):
@@ -200,3 +200,93 @@ class RoomAPITests(TestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn('token', response.data)
+
+class ChatAPITests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.token_url = reverse('token-generate')
+
+    def url(self, room_name):
+        return reverse('chat-messages', kwargs={'room_name': room_name})
+
+    def test_post_message_requires_existing_room(self):
+        """Test posting to an unknown room returns 404"""
+        response = self.client.post(
+            self.url('ghost-room'),
+            {"body": "hello"},
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_post_and_list_messages(self):
+        """Test posting a message then listing it"""
+        Room.objects.create(room_name='chat-room')
+
+        post = self.client.post(
+            self.url('chat-room'),
+            {"sender_name": "Alice", "role": "viewer", "body": "Great stream!"},
+            format='json'
+        )
+
+        self.assertEqual(post.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(post.data['body'], 'Great stream!')
+        self.assertEqual(post.data['sender_name'], 'Alice')
+
+        listing = self.client.get(self.url('chat-room'))
+        self.assertEqual(listing.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(listing.data['messages']), 1)
+        self.assertEqual(listing.data['messages'][0]['body'], 'Great stream!')
+
+    def test_list_messages_since_filter(self):
+        """Test GET messages?since=<id> only returns newer messages"""
+        Room.objects.create(room_name='chat-room')
+        first = ChatMessage.objects.create(room_name='chat-room', sender_name='A', body='first')
+        ChatMessage.objects.create(room_name='chat-room', sender_name='B', body='second')
+
+        listing = self.client.get(self.url('chat-room'), {'since': first.id})
+
+        self.assertEqual(len(listing.data['messages']), 1)
+        self.assertEqual(listing.data['messages'][0]['body'], 'second')
+
+    def test_post_empty_body_rejected(self):
+        """Test posting a blank message returns 400"""
+        Room.objects.create(room_name='chat-room')
+
+        response = self.client.post(
+            self.url('chat-room'),
+            {"sender_name": "Alice", "body": "   "},
+            format='json'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_post_to_protected_room_requires_password(self):
+        """Test posting to a protected room without the password is denied"""
+        protected = Room.objects.create(room_name='locked-chat')
+        protected.set_password('pw123')
+        protected.save()
+
+        denied = self.client.post(
+            self.url('locked-chat'),
+            {"body": "hello"},
+            format='json'
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        allowed = self.client.post(
+            self.url('locked-chat'),
+            {"body": "hello", "password": "pw123"},
+            format='json'
+        )
+        self.assertEqual(allowed.status_code, status.HTTP_201_CREATED)
+
+    def test_messages_are_scoped_to_room(self):
+        """Test messages in one room do not leak into another"""
+        Room.objects.create(room_name='room-a')
+        Room.objects.create(room_name='room-b')
+        ChatMessage.objects.create(room_name='room-a', body='only in a')
+
+        listing = self.client.get(self.url('room-b'))
+
+        self.assertEqual(len(listing.data['messages']), 0)

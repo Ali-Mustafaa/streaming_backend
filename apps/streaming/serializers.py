@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Room
+from .models import Room, ChatMessage
 from .sanitizers import sanitize_room_name, sanitize_username
 
 
@@ -73,6 +73,48 @@ class RoomCreateSerializer(serializers.Serializer):
             return sanitize_room_name(value)
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from exc
+
+    def validate_password(self, value: str) -> str:
+        return value.strip()
+
+class ChatMessageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ChatMessage
+        fields = ['id', 'sender_name', 'role', 'body', 'created_at']
+
+class ChatMessageCreateSerializer(serializers.Serializer):
+    sender_name = serializers.CharField(
+        max_length=100,
+        required=False,
+        allow_blank=True,
+        default='Anonymous',
+        help_text="Display name of the sender."
+    )
+    role = serializers.ChoiceField(
+        choices=['broadcaster', 'viewer'],
+        default='viewer',
+        help_text="Role of the sender."
+    )
+    body = serializers.CharField(
+        max_length=500,
+        help_text="Message content."
+    )
+    password = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_blank=True,
+        help_text="Room password, required when posting to a password-protected room."
+    )
+
+    def validate_sender_name(self, value: str) -> str:
+        cleaned = sanitize_username(value) or 'Anonymous'
+        return cleaned
+
+    def validate_body(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Message body cannot be empty.")
+        return cleaned
 
     def validate_password(self, value: str) -> str:
         return value.strip()
