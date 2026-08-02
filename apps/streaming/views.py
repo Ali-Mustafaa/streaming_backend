@@ -1,3 +1,6 @@
+from datetime import timedelta
+
+from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -12,6 +15,19 @@ from .serializers import (
     ChatMessageCreateSerializer,
 )
 from .services import generate_token
+
+ROOM_STALE_GRACE_SECONDS = 120
+
+
+def purge_stale_rooms() -> int:
+    """Delete rooms whose broadcaster stopped heartbeating (closed tab/browser)."""
+    cutoff = timezone.now() - timedelta(seconds=ROOM_STALE_GRACE_SECONDS)
+    stale = Room.objects.filter(last_active_at__lt=cutoff)
+    count = stale.count()
+    for room_name in stale.values_list('room_name', flat=True):
+        ChatMessage.objects.filter(room_name=room_name).delete()
+    stale.delete()
+    return count
 
 
 class TokenGenerateView(APIView):
@@ -37,7 +53,7 @@ class TokenGenerateView(APIView):
         password = validated_data.get('password', '')
 
         room = Room.objects.filter(room_name=room_name).first()
-        if room is not None and room.is_protected and not room.check_password(password):
+        if room is not None and not room.authorize(password):
             return Response(
                 {"error": "This room is password-protected. A valid password is required."},
                 status=status.HTTP_403_FORBIDDEN
@@ -65,6 +81,7 @@ class RoomListCreateView(APIView):
     """
 
     def get(self, request, *args, **kwargs):
+        purge_stale_rooms()
         rooms = Room.objects.all().order_by('-created_at')
         serializer = RoomSerializer(rooms, many=True)
         return Response({"rooms": serializer.data}, status=status.HTTP_200_OK)
@@ -167,7 +184,7 @@ class ChatMessageListCreateView(APIView):
 
         validated_data = serializer.validated_data
         password = validated_data.get('password', '')
-        if room.is_protected and not room.check_password(password):
+        if not room.authorize(password):
             return Response(
                 {"error": "This room is password-protected. A valid password is required to send messages."},
                 status=status.HTTP_403_FORBIDDEN
@@ -181,3 +198,57 @@ class ChatMessageListCreateView(APIView):
         )
         response_serializer = ChatMessageSerializer(message)
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class RoomHeartbeatView(APIView):
+    """
+    POST /api/rooms/<room_name>/heartbeat/
+
+    Keeps a room alive while the broadcaster is connected. Rooms whose
+    heartbeat stops are purged from the room list automatically.
+    """
+
+    def post(self, request, room_name, *args, **kwargs):
+        room = Room.objects.filter(room_name=room_name).first()
+        if room is None:
+            return Response(
+                {"error": "Room not found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        password = request.data.get('password', '')
+        if not room.authorize(password):
+            return Response(
+                {"error": "This room is password-protected. A valid password is required."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        Room.objects.filter(room_name=room_name).update(last_active_at=timezone.now())
+        return Response({"ok": True}, status=status.HTTP_200_OK)
+
+
+class RoomDeleteView(APIView):
+    """
+    DELETE /api/rooms/<room_name>/
+
+    Removes a room (and its chat history) once the broadcaster ends the stream.
+    """
+
+    def delete(self, request, room_name, *args, **kwargs):
+        room = Room.objects.filter(room_name=room_name).first()
+        if room is None:
+            return Response(
+                {"error": "Room not found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        password = request.data.get('password', '')
+        if not room.authorize(password):
+            return Response(
+                {"error": "This room is password-protected. A valid password is required."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        ChatMessage.objects.filter(room_name=room_name).delete()
+        room.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)

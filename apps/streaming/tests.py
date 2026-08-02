@@ -1,5 +1,7 @@
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
+from datetime import timedelta
 from rest_framework.test import APIClient
 from rest_framework import status
 from .models import Room, ChatMessage
@@ -290,3 +292,96 @@ class ChatAPITests(TestCase):
         listing = self.client.get(self.url('room-b'))
 
         self.assertEqual(len(listing.data['messages']), 0)
+
+class RoomLifecycleTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.list_url = reverse('room-list-create')
+
+    def heartbeat_url(self, room_name):
+        return reverse('room-heartbeat', kwargs={'room_name': room_name})
+
+    def delete_url(self, room_name):
+        return reverse('room-delete', kwargs={'room_name': room_name})
+
+    def test_heartbeat_updates_last_active(self):
+        """Test POST heartbeat refreshes last_active_at"""
+        room = Room.objects.create(room_name='active-room')
+        before = room.last_active_at
+
+        response = self.client.post(self.heartbeat_url('active-room'), {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        room.refresh_from_db()
+        self.assertGreater(room.last_active_at, before)
+
+    def test_heartbeat_missing_room(self):
+        """Test heartbeat for an unknown room returns 404"""
+        response = self.client.post(self.heartbeat_url('ghost'), {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_heartbeat_protected_room_requires_password(self):
+        """Test heartbeat to a protected room without password is denied"""
+        protected = Room.objects.create(room_name='locked-heartbeat')
+        protected.set_password('pw123')
+        protected.save()
+
+        denied = self.client.post(self.heartbeat_url('locked-heartbeat'), {}, format='json')
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        allowed = self.client.post(
+            self.heartbeat_url('locked-heartbeat'),
+            {"password": "pw123"},
+            format='json'
+        )
+        self.assertEqual(allowed.status_code, status.HTTP_200_OK)
+
+    def test_delete_removes_room_and_messages(self):
+        """Test DELETE removes the room and its chat history"""
+        Room.objects.create(room_name='bye-room')
+        ChatMessage.objects.create(room_name='bye-room', body='last words')
+
+        response = self.client.delete(self.delete_url('bye-room'))
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Room.objects.filter(room_name='bye-room').exists())
+        self.assertFalse(ChatMessage.objects.filter(room_name='bye-room').exists())
+
+    def test_delete_protected_room_requires_password(self):
+        """Test DELETE on a protected room without password is denied"""
+        protected = Room.objects.create(room_name='locked-delete')
+        protected.set_password('pw123')
+        protected.save()
+
+        denied = self.client.delete(self.delete_url('locked-delete'))
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(Room.objects.filter(room_name='locked-delete').exists())
+
+        allowed = self.client.delete(self.delete_url('locked-delete'), {"password": "pw123"}, format='json')
+        self.assertEqual(allowed.status_code, status.HTTP_204_NO_CONTENT)
+
+    def test_stale_room_purged_on_list(self):
+        """Test rooms without recent heartbeats are removed from the list"""
+        stale = Room.objects.create(room_name='stale-room')
+        Room.objects.filter(room_name='stale-room').update(
+            last_active_at=timezone.now() - timedelta(minutes=10)
+        )
+        ChatMessage.objects.create(room_name='stale-room', body='old chat')
+
+        response = self.client.get(self.list_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        room_names = [r['room_name'] for r in response.data['rooms']]
+        self.assertNotIn('stale-room', room_names)
+        self.assertFalse(Room.objects.filter(room_name='stale-room').exists())
+        self.assertFalse(ChatMessage.objects.filter(room_name='stale-room').exists())
+
+    def test_fresh_room_kept_on_list(self):
+        """Test rooms with recent heartbeats stay in the list"""
+        Room.objects.create(room_name='fresh-room')
+
+        response = self.client.get(self.list_url)
+
+        room_names = [r['room_name'] for r in response.data['rooms']]
+        self.assertIn('fresh-room', room_names)
