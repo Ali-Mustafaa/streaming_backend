@@ -1,16 +1,25 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from .serializers import TokenGenerateRequestSerializer, TokenGenerateResponseSerializer
+from .models import Room
+from .serializers import (
+    TokenGenerateRequestSerializer,
+    TokenGenerateResponseSerializer,
+    RoomSerializer,
+    RoomCreateSerializer,
+    RoomVerifySerializer,
+)
 from .services import generate_token
+
 
 class TokenGenerateView(APIView):
     """
     POST /api/tokens/generate/
-    
+
     Generates a secure, role-scoped LiveKit JWT AccessToken for WebRTC connections.
+    Requires the room password when the target room is password-protected.
     """
-    
+
     def post(self, request, *args, **kwargs):
         serializer = TokenGenerateRequestSerializer(data=request.data)
         if not serializer.is_valid():
@@ -18,12 +27,20 @@ class TokenGenerateView(APIView):
                 {"error": "Invalid request parameters.", "details": serializer.errors},
                 status=status.HTTP_400_BAD_REQUEST
             )
-            
+
         validated_data = serializer.validated_data
         room_name = validated_data.get('room_name', 'demo-room')
         role = validated_data.get('role', 'viewer')
         username = validated_data.get('username') or None
-        
+        password = validated_data.get('password', '')
+
+        room = Room.objects.filter(room_name=room_name).first()
+        if room is not None and room.is_protected and not room.check_password(password):
+            return Response(
+                {"error": "This room is password-protected. A valid password is required."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         try:
             token_data = generate_token(
                 room_name=room_name,
@@ -37,3 +54,68 @@ class TokenGenerateView(APIView):
                 {"error": "Failed to generate LiveKit token.", "message": str(e)},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+
+class RoomListCreateView(APIView):
+    """
+    GET  /api/rooms/  - List all registered rooms (passwords are never exposed).
+    POST /api/rooms/  - Register a room with an optional password.
+    """
+
+    def get(self, request, *args, **kwargs):
+        rooms = Room.objects.all().order_by('-created_at')
+        serializer = RoomSerializer(rooms, many=True)
+        return Response({"rooms": serializer.data}, status=status.HTTP_200_OK)
+
+    def post(self, request, *args, **kwargs):
+        serializer = RoomCreateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": "Invalid request parameters.", "details": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        validated_data = serializer.validated_data
+        room_name = validated_data['room_name']
+        password = validated_data.get('password', '')
+
+        room, created = Room.objects.get_or_create(room_name=room_name)
+        room.set_password(password)
+        room.save(update_fields=['password'])
+
+        response_serializer = RoomSerializer(room)
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class RoomVerifyView(APIView):
+    """
+    POST /api/rooms/verify/ - Verify a room password.
+    Returns 200 on success, 403 on wrong/missing password, 404 if the room does not exist.
+    """
+
+    def post(self, request, *args, **kwargs):
+        serializer = RoomVerifySerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": "Invalid request parameters.", "details": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        validated_data = serializer.validated_data
+        room_name = validated_data['room_name']
+        password = validated_data.get('password', '')
+
+        room = Room.objects.filter(room_name=room_name).first()
+        if room is None:
+            return Response(
+                {"error": "Room not found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        if not room.check_password(password):
+            return Response(
+                {"valid": False, "error": "Incorrect password."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        return Response({"valid": True, "room_name": room_name}, status=status.HTTP_200_OK)
